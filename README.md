@@ -180,5 +180,10 @@ GSE_io/
 ├── requirements.txt   # Python dependencies
 ├── README.md
 ├── .gitignore
+├── LICENSE            # MIT
 └── hx711py/           # (you add this) HX711 driver, see Setup
 ```
+
+## License
+
+Released under the [MIT License](LICENSE).
