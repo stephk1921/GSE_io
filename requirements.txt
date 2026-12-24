@@ -1,0 +1,14 @@
+# Runtime dependencies for rocket_server.py (Raspberry Pi).
+# Every hardware library is optional at import time: if one is missing the
+# script prints a [WARN] and falls back to stub / mock data, so it can be
+# run or syntax-checked on a non-Pi machine with none of these installed.
+
+RPi.GPIO                        # relay outputs (import RPi.GPIO)
+gpiozero                        # vent servo (from gpiozero import Servo)
+pigpio                          # pin factory used by gpiozero (needs the pigpiod daemon)
+adafruit-circuitpython-max31855 # thermocouple (import adafruit_max31855)
+adafruit-blinka                 # provides the board and digitalio modules
+
+# HX711 load cell: `from hx711 import HX711` is loaded from a local
+# ./hx711py folder next to the script (https://github.com/tatobari/hx711py),
+# not from PyPI. See README.md, "Setup".
