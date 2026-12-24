@@ -10,9 +10,12 @@ It runs on the Pi at the stand and lets a remote Ground Station:
 all over a single TCP connection that uses a small 5-byte binary protocol. Every
 sensor reading is also logged to CSV on the Pi.
 
-The server is built to fail safe: on Ctrl+C, SIGTERM (for example `systemctl stop`),
-an unhandled exception or normal exit, it sets every relay LOW, moves the servo
-back to its closed/home position and releases the GPIO pins.
+The server is built to fail safe:
+
+- When the Ground Station disconnects (or the link drops), every relay is set LOW
+  and the servo goes back to closed before the server waits for the next connection.
+- On Ctrl+C, SIGTERM (for example `systemctl stop`), the shutdown command, an
+  unhandled exception or normal exit, it does the same and then releases the GPIO pins.
 
 > The matching Ground Station client (`ground_station.py`, referred to in the
 > script) is not in this repository.
@@ -63,7 +66,8 @@ python3 rocket_server.py
 
 The server listens on `0.0.0.0:5000`, tares the load cell at startup (**remove all
 weight from the stand first**), starts logging, and waits for one Ground Station to
-connect. When that client disconnects it goes back to waiting for the next one.
+connect. When that client disconnects it turns all outputs off and goes back to
+waiting for the next one; sensors keep logging in between.
 Stop it with Ctrl+C; the safety shutdown runs on the way out.
 
 Example startup output:
@@ -119,7 +123,7 @@ Every packet, in both directions, is exactly **5 bytes**:
 | `00` | `CMD_READ`     | Start streaming the port's value back at `TELEMETRY_HZ` (Thrust and Thermo only) |
 | `01` | `CMD_SET`      | Set a relay or the servo from the value |
 | `10` | `CMD_SERVO`    | Reserved, not used |
-| `11` | `CMD_SHUTDOWN` | Ends the current session (see the script for details) |
+| `11` | `CMD_SHUTDOWN` | Emergency stop: relays off, servo closed, then the server exits (port and value ignored) |
 
 Example client in Python:
 

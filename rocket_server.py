@@ -18,8 +18,12 @@
     - A try/finally safety block guarantees hardware shutdown on ANY exit path.
 
   Safety guarantee:
-    On exit (KeyboardInterrupt, connection loss, or any exception) the finally
-    block will:
+    When a Ground Station session ends (connection loss, receive error, or
+    CMD_SHUTDOWN), every relay is set LOW and the vent servo is closed before
+    the server waits for the next connection.  Sensor threads keep running.
+
+    On exit (KeyboardInterrupt, SIGTERM, CMD_SHUTDOWN, or any exception) the
+    finally block will, once:
       • Set every relay GPIO LOW  (kills output power)
       • Return the vent servo to its "Closed / Home" (min) position
       • Call GPIO.cleanup()
@@ -42,7 +46,7 @@
     CMD_READ     = 0b00  (request telemetry stream for a port)
     CMD_SET      = 0b01  (set relay/servo on/off)
     CMD_SERVO    = 0b10  (reserved for servo-specific commands)
-    CMD_SHUTDOWN = 0b11  (emergency shutdown)
+    CMD_SHUTDOWN = 0b11  (emergency shutdown: outputs safe, server exits)
 
   PIN CONFIGURATION  ← edit this section to match your wiring
   ---------------------------------------------------------------
@@ -218,8 +222,17 @@ _relay_states = {k: False for k in RELAY_PINS}
 # Servo state
 _servo_is_open = False
 
-# Flag to signal all threads to stop gracefully
+# Flag to signal all threads to stop gracefully (whole process is exiting).
+# Sensor threads run until this is set.
 _shutdown_event = threading.Event()
+
+# Flag to end the current Ground Station session only (client disconnected,
+# receive error, or shutdown).  Telemetry streams and the command loop stop on
+# this; sensor threads keep running so the next connection gets live data.
+_session_event = threading.Event()
+
+# Set once emergency_shutdown() has run, so the atexit call does not repeat it
+_shutdown_done = False
 
 # Active client connection (set by main accept loop)
 _client_conn = None
@@ -428,7 +441,7 @@ def sendall_thread(port, command):
     port_name = key
     print(f"[THREAD] Telemetry stream started for {port_name} (port={port})")
 
-    while not _shutdown_event.is_set():
+    while not _session_event.is_set():
         with _state_lock:
             value = _latest[key]
         packet = struct.pack('<f', value) + bytes([type_id])
@@ -441,7 +454,7 @@ def sendall_thread(port, command):
             except OSError as e:
                 print(f"[THREAD] Send error on {port_name}: {e}")
                 break
-        _shutdown_event.wait(1.0 / TELEMETRY_HZ)
+        _session_event.wait(1.0 / TELEMETRY_HZ)
 
     print(f"[THREAD] {port_name} stream stopped")
 
@@ -553,7 +566,11 @@ def dispatch_command(packet: bytes, servo):
 
     elif command == CMD_SHUTDOWN:
         print("[CMD] SHUTDOWN command received — initiating emergency shutdown")
+        # Make outputs safe immediately, then end the session and the server;
+        # main() runs the full emergency_shutdown() on the way out.
+        set_outputs_safe(servo)
         _shutdown_event.set()
+        _session_event.set()
 
     else:
         print(f"[CMD] Unsupported command: {command}")
@@ -583,7 +600,7 @@ def command_receive_loop(conn, servo):
     """
     print("[SERVER] Waiting for commands (binary protocol)...")
 
-    while not _shutdown_event.is_set():
+    while not _session_event.is_set():
         try:
             data = recv_exact(conn, PACKET_SIZE)
             dispatch_command(data, servo)
@@ -595,18 +612,58 @@ def command_receive_loop(conn, servo):
             print(f"[SERVER] Receive error: {e}")
             break
 
-    _shutdown_event.set()
+    _session_event.set()
 
 
 # ════════════════════════════════════════════════════════════════════════════
 #  ⑦  SAFETY SHUTDOWN  (called by finally block AND atexit)
 # ════════════════════════════════════════════════════════════════════════════
 
+def set_outputs_safe(servo):
+    """
+    Put every output in its safe state WITHOUT releasing the GPIO pins:
+      • every relay GPIO LOW  (removes output power)
+      • vent servo back to min (Closed / Home)
+
+    Used when a Ground Station session ends (disconnect, error, SHUTDOWN
+    command) and as the first part of emergency_shutdown().
+    """
+    global _servo_is_open
+
+    # ── Kill all relays ───────────────────────────────────────────────────
+    with _state_lock:
+        for name in _relay_states:
+            _relay_states[name] = False
+    if _GPIO_AVAILABLE:
+        for name, pin in RELAY_PINS.items():
+            try:
+                GPIO.output(pin, GPIO.LOW)
+                print(f"  [SAFETY] {name} pin {pin} → LOW")
+            except Exception as e:
+                print(f"  [SAFETY] {name} pin {pin} LOW failed: {e}")
+        print("  [SAFETY] All relay outputs cut")
+    else:
+        print("  [SAFETY STUB] All relays would be set LOW")
+
+    # ── Return servo to closed/home ───────────────────────────────────────
+    _servo_is_open = False
+    if servo is not None:
+        try:
+            servo.min()
+            print("  [SAFETY] Servo returned to CLOSED / HOME position")
+        except Exception as e:
+            print(f"  [SAFETY] Servo close failed: {e}")
+    else:
+        print("  [SAFETY STUB] Servo would be returned to CLOSED")
+
+
 def emergency_shutdown(servo):
     """
     CRITICAL SAFETY FUNCTION
     ─────────────────────────
     Called on any exit path (normal, KeyboardInterrupt, exception, SIGTERM).
+    Runs only once: the finally block in main() calls it, and the atexit
+    call that follows returns immediately.
 
     Actions (in order):
       1. Signal all threads to stop.
@@ -617,29 +674,19 @@ def emergency_shutdown(servo):
     Sensor power is intentionally NOT cut here (relays are assumed to only
     control output/ignition circuits, not the Pi's own 5 V rail or sensors).
     """
+    global _shutdown_done
+    if _shutdown_done:
+        return
+    _shutdown_done = True
+
     print("\n" + "═" * 60)
     print("  ⚠  EMERGENCY SHUTDOWN INITIATED")
     print("═" * 60)
     _shutdown_event.set()
+    _session_event.set()
 
-    # ── Kill all relays ───────────────────────────────────────────────────
-    if _GPIO_AVAILABLE:
-        for name, pin in RELAY_PINS.items():
-            GPIO.output(pin, GPIO.LOW)
-            print(f"  [SAFETY] {name} pin {pin} → LOW")
-        print("  [SAFETY] All relay outputs cut")
-    else:
-        print("  [SAFETY STUB] All relays would be set LOW")
-
-    # ── Return servo to closed/home ───────────────────────────────────────
-    if servo is not None:
-        try:
-            servo.min()
-            print("  [SAFETY] Servo returned to CLOSED / HOME position")
-        except Exception as e:
-            print(f"  [SAFETY] Servo close failed: {e}")
-    else:
-        print("  [SAFETY STUB] Servo would be returned to CLOSED")
+    # ── Relays LOW, servo closed ──────────────────────────────────────────
+    set_outputs_safe(servo)
 
     # ── GPIO cleanup ──────────────────────────────────────────────────────
     if _GPIO_AVAILABLE:
@@ -659,6 +706,8 @@ def emergency_shutdown(servo):
 # ════════════════════════════════════════════════════════════════════════════
 
 def main():
+    global _client_conn
+
     print("=" * 60)
     print("  GSE Rocket Controller Server  —  rocket_server.py")
     print(f"  Binding to {HOST}:{PORT}")
@@ -702,7 +751,7 @@ def main():
     # ── Main loop: accept one connection at a time ────────────────────────
     try:
         while True:
-            _shutdown_event.clear()          # Reset for a new connection
+            _session_event.clear()           # Reset for a new connection
             print("[SERVER] Waiting for connection…")
 
             try:
@@ -710,7 +759,6 @@ def main():
                 while True:
                     try:
                         conn, addr = server_sock.accept()
-                        global _client_conn
                         with _client_lock:
                             _client_conn = conn
                         break
@@ -726,8 +774,9 @@ def main():
             command_receive_loop(conn, servo)
 
             # ── Cleanup after client disconnects ──────────────────────────
-            # Signal stream threads to stop, then wait briefly
-            _shutdown_event.set()
+            # Signal stream threads to stop, then wait briefly.
+            # Sensor threads keep running for the next connection.
+            _session_event.set()
             for port_id, t in list(_stream_threads.items()):
                 t.join(timeout=1.0)
             _stream_threads.clear()
@@ -740,7 +789,15 @@ def main():
             with _client_lock:
                 _client_conn = None
 
-            print("[SERVER] Session ended — ready for next connection\n")
+            # No Ground Station in control any more → outputs to safe state
+            print("[SERVER] Session ended — setting outputs to safe state")
+            set_outputs_safe(servo)
+
+            if _shutdown_event.is_set():
+                print("[SERVER] Shutdown requested — exiting")
+                break
+
+            print("[SERVER] Ready for next connection\n")
 
     except KeyboardInterrupt:
         print("\n[SERVER] KeyboardInterrupt — shutting down")
