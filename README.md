@@ -1,7 +1,11 @@
 # GSE_io
 
-Raspberry Pi server for a rocket **Ground Support Equipment (GSE)** test stand.
-It runs on the Pi at the stand and lets a remote Ground Station:
+Control software for a rocket **Ground Support Equipment (GSE)** test stand, in two parts:
+
+- **`rocket_server.py`** runs on a Raspberry Pi at the stand.
+- **`ground_station.py`** is a desktop GUI for the laptop at the control table.
+
+The server lets the Ground Station:
 
 - read **thrust** from an HX711 load cell and **temperature** from a MAX31855 thermocouple,
 - switch **three relays** (for example fuel valve, oxidiser valve and igniter power),
@@ -17,8 +21,6 @@ The server is built to fail safe:
 - On Ctrl+C, SIGTERM (for example `systemctl stop`), the shutdown command, an
   unhandled exception or normal exit, it does the same and then releases the GPIO pins.
 
-> The matching Ground Station client (`ground_station.py`, referred to in the
-> script) is not in this repository.
 
 ## Requirements
 
@@ -95,6 +97,76 @@ against the server without any hardware:
 ```bash
 python3 rocket_server.py   # on any machine, no packages needed
 ```
+
+## Ground Station GUI
+
+`ground_station.py` is a desktop app (Tkinter + matplotlib) that connects to the
+server and gives you:
+
+- **Connect / Disconnect** to the Pi's host and port, with a connection status light
+- **Relay 1–3 switches** (fuel valve, oxidiser valve, igniter). The **igniter can only
+  be switched on after ticking "ARM igniter"** and confirming a dialog; it disarms
+  itself when switched off.
+- **Vent valve** Open / Close
+- **All outputs OFF**: relays off and vent closed, server keeps running
+- **EMERGENCY STOP** (big red button, or the **Esc** key): sends every output OFF, then
+  `CMD_SHUTDOWN`, so `rocket_server.py` makes everything safe and **exits**. Restart it
+  on the Pi to reconnect. If the GUI is not connected, it warns you to cut power by hand.
+- **Live plots** of thrust (N) and temperature (°C) over the last 30 s, with current and
+  peak values, and a red **NO DATA** warning if a sensor goes quiet for more than 1 s
+- **CSV recording** of the received telemetry on the laptop, and an event log
+
+Buttons never take keyboard focus, so a stray Space or Enter can't toggle a relay.
+Switch states are what the GUI **commanded**: the server does not report relay state
+back. When the connection drops, the server turns every output off, and the GUI resets
+its switches to OFF to match.
+
+### Install and run (laptop / PC)
+
+You need Python 3.8+ with Tkinter (included in the python.org installers for Windows
+and macOS; on Linux, `sudo apt install python3-tk`).
+
+```bash
+pip install -r requirements-ground-station.txt
+python ground_station.py                     # then type the Pi's address and press Connect
+python ground_station.py 192.168.1.50 5000   # or pass host and port
+```
+
+Settings such as `DEFAULT_HOST`, `PLOT_WINDOW_S` and `STALE_AFTER_S` are constants at the
+top of `ground_station.py`. The relay names in the GUI are in `RELAYS`.
+
+## Testing without hardware
+
+The server runs in [stub mode](#stub-mode) on any computer, so you can try the whole
+system on one laptop:
+
+1. Open a terminal in the repo and start the server:
+   ```bash
+   python rocket_server.py
+   ```
+   It prints `[WARN] ... stubbed` lines and `Listening on 0.0.0.0:5000`.
+2. Open a **second** terminal and start the GUI pointed at your own machine:
+   ```bash
+   python ground_station.py 127.0.0.1
+   ```
+3. Press **Connect**. The status turns green, the plots start moving (random thrust
+   0–250 N, temperature around 25 °C), and the server terminal shows
+   `Ground Station connected`.
+4. Flip the relays and the vent. Each click shows up in the server terminal, for example
+   `[CMD] RELAY_1 → ON  (pin 17)`. Try the igniter with and without **ARM**.
+5. Press **Disconnect**: the server prints `Session ended — setting outputs to safe state`.
+   Connect again and the plots carry on.
+6. Press **EMERGENCY STOP** (or Esc): the server prints `EMERGENCY SHUTDOWN INITIATED`
+   and exits, and the GUI shows Disconnected.
+
+To test against the real Pi, start `rocket_server.py` on the Pi and connect to its
+address (`raspberrypi.local` or its IP). The laptop and the Pi must be on the same
+network, and port 5000 must not be blocked. Do your first hardware test **with the
+igniter disconnected**.
+
+> On Windows, if you redirect the server's output to a file, set
+> `PYTHONIOENCODING=utf-8` first: the log lines contain characters such as `→` that
+> the default file encoding cannot print. Running it normally in a terminal is fine.
 
 ## Protocol
 
@@ -176,12 +248,14 @@ They are ignored by git (see `.gitignore`).
 
 ```
 GSE_io/
-├── rocket_server.py   # the Pi server: sensors, relays, servo, TCP protocol, safety shutdown
-├── requirements.txt   # Python dependencies
+├── rocket_server.py                  # the Pi server: sensors, relays, servo, TCP protocol, safety shutdown
+├── ground_station.py                 # laptop GUI: switches, live plots, E-STOP, recording
+├── requirements.txt                  # Python dependencies for the Pi server
+├── requirements-ground-station.txt   # Python dependencies for the GUI
 ├── README.md
 ├── .gitignore
-├── LICENSE            # MIT
-└── hx711py/           # (you add this) HX711 driver, see Setup
+├── LICENSE                           # MIT
+└── hx711py/                          # (you add this) HX711 driver, see Setup
 ```
 
 ## License

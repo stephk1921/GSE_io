@@ -1,0 +1,4 @@
+# Dependencies for ground_station.py (the laptop / PC GUI).
+# Tkinter ships with the python.org installers for Windows and macOS;
+# on Debian/Ubuntu/Raspberry Pi OS install it with: sudo apt install python3-tk
+matplotlib>=3.5

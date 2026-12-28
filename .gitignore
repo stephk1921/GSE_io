@@ -30,3 +30,6 @@ thermo_log.csv
 .idea/
 .DS_Store
 Thumbs.db
+
+# Telemetry recordings saved by ground_station.py
+ground_*.csv
