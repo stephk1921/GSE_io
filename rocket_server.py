@@ -18,8 +18,8 @@
     - A try/finally safety block guarantees hardware shutdown on ANY exit path.
 
   Safety guarantee:
-    When a Ground Station session ends (connection loss, receive error, or
-    CMD_SHUTDOWN), every relay is set LOW and the vent servo is closed before
+    When a Ground Station session ends (connection loss, receive error,
+    heartbeat watchdog timeout, or CMD_SHUTDOWN), every relay is set LOW and the vent servo is closed before
     the server waits for the next connection.  Sensor threads keep running.
 
     On exit (KeyboardInterrupt, SIGTERM, CMD_SHUTDOWN, or any exception) the
@@ -45,7 +45,7 @@
   Commands:
     CMD_READ     = 0b00  (request telemetry stream for a port)
     CMD_SET      = 0b01  (set relay/servo on/off)
-    CMD_SERVO    = 0b10  (reserved for servo-specific commands)
+    CMD_HEARTBEAT= 0b10  (Ground Station "still here"; port and value ignored)
     CMD_SHUTDOWN = 0b11  (emergency shutdown: outputs safe, server exits)
 
   PIN CONFIGURATION  ← edit this section to match your wiring
@@ -78,6 +78,7 @@ import json
 import csv
 import time
 import socket
+import select
 import threading
 import datetime
 import random
@@ -164,6 +165,13 @@ THERMO_LOG   = os.path.join(_SCRIPT_DIR, "thermo_log.csv")
 # ── Telemetry rate ────────────────────────────────────────────────────────────
 TELEMETRY_HZ     = 20      # How many binary packets per second to stream
 
+# ── Heartbeat watchdog ────────────────────────────────────────────────────────
+# The Ground Station sends a CMD_HEARTBEAT packet several times a second.
+# If NO packet of any kind arrives for this many seconds, the session is ended
+# and every output is set safe — even if the TCP connection still looks open
+# (frozen laptop, Wi-Fi out of range, laptop asleep).  Set to None to disable.
+HEARTBEAT_TIMEOUT_S = 1.0
+
 
 # ── Packet Protocol ──────────────────────────────────────────────────────
 # Every packet is exactly 5 bytes: [float32 (4 bytes)] + [type_id (1 byte)]
@@ -180,7 +188,7 @@ Thermo   = 0b000110         # 6  — value = temperature in °C
 # Commands (lower 2 bits of type_id):
 CMD_READ      = 0b00        # Request telemetry stream for a port
 CMD_SET       = 0b01        # Set relay/servo on/off (value > 0 = ON)
-CMD_SERVO     = 0b10        # Reserved for servo-specific commands
+CMD_HEARTBEAT = 0b10        # Ground Station keep-alive (resets the watchdog)
 CMD_SHUTDOWN  = 0b11        # Emergency shutdown
 
 # Map port IDs to _latest keys for telemetry lookups
@@ -526,6 +534,9 @@ def dispatch_command(packet: bytes, servo):
     command = type_id & 0b00000011        # Lower 2 bits
     port    = (type_id >> 2) & 0b00111111  # Upper 6 bits
 
+    if command == CMD_HEARTBEAT:
+        return   # Keep-alive only; the receive loop already reset the watchdog
+
     print(f"[CMD] Received: port={port}, command={command}, value={value:.4f}")
 
     if command == CMD_SET:
@@ -580,36 +591,47 @@ def dispatch_command(packet: bytes, servo):
 #  ⑥  COMMAND RECEIVE LOOP  (runs in main thread after client connects)
 # ════════════════════════════════════════════════════════════════════════════
 
-def recv_exact(conn, n):
-    """Read exactly n bytes from conn, blocking until all arrive."""
-    buf = b""
-    while len(buf) < n:
-        chunk = conn.recv(n - len(buf))
-        if not chunk:
-            raise ConnectionError("Client disconnected")
-        buf += chunk
-    return buf
-
-
 def command_receive_loop(conn, servo):
     """
-    Blocking loop that reads 5-byte binary command packets from the
-    Ground Station connection and dispatches them to the hardware handlers.
+    Loop that reads 5-byte binary command packets from the Ground Station
+    connection and dispatches them to the hardware handlers.
 
-    Returns when the connection is closed or an error occurs.
+    Also runs the heartbeat watchdog: it waits for data in short slices
+    (select, 0.1 s) and ends the session if nothing at all has arrived for
+    HEARTBEAT_TIMEOUT_S seconds.
+
+    Returns when the connection is closed, an error occurs, or the
+    watchdog expires.
     """
     print("[SERVER] Waiting for commands (binary protocol)...")
+    if HEARTBEAT_TIMEOUT_S:
+        print(f"[WATCHDOG] Armed: session ends if the Ground Station is silent "
+              f"for {HEARTBEAT_TIMEOUT_S:.1f} s")
+
+    buf = b""
+    last_rx = time.monotonic()
 
     while not _session_event.is_set():
         try:
-            data = recv_exact(conn, PACKET_SIZE)
-            dispatch_command(data, servo)
+            readable, _, _ = select.select([conn], [], [], 0.1)
+            if readable:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    print("[SERVER] Client disconnected")
+                    break
+                buf += chunk
+                last_rx = time.monotonic()
+                while len(buf) >= PACKET_SIZE:
+                    packet, buf = buf[:PACKET_SIZE], buf[PACKET_SIZE:]
+                    dispatch_command(packet, servo)
 
-        except ConnectionError as e:
-            print(f"[SERVER] {e}")
-            break
-        except (OSError, struct.error) as e:
+        except (OSError, ValueError, struct.error) as e:
             print(f"[SERVER] Receive error: {e}")
+            break
+
+        if HEARTBEAT_TIMEOUT_S and time.monotonic() - last_rx > HEARTBEAT_TIMEOUT_S:
+            print(f"[WATCHDOG] No data from Ground Station for "
+                  f"{time.monotonic() - last_rx:.1f} s — ending session")
             break
 
     _session_event.set()

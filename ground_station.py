@@ -23,6 +23,9 @@
     • Stale-telemetry warning when no data arrives for STALE_AFTER_S seconds
     • Optional CSV recording of received telemetry on this machine
     • Event log
+    • Heartbeat: a CMD_HEARTBEAT packet every HEARTBEAT_MS while connected.
+      It is sent from the GUI thread, so if this program freezes the
+      heartbeats stop and the server's watchdog turns every output OFF.
 
   Requirements: Python 3.8+ with Tkinter, and matplotlib.
   Usage:        python ground_station.py [host] [port]
@@ -59,6 +62,8 @@ PLOT_WINDOW_S = 30.0     # seconds of history shown on the plots
 UI_REFRESH_MS = 100      # GUI / plot refresh period
 STALE_AFTER_S = 1.0      # warn if a sensor sends nothing for this long
 CONNECT_TIMEOUT_S = 3.0
+HEARTBEAT_MS = 200       # keep-alive period; must be well under the server's
+                         # HEARTBEAT_TIMEOUT_S (1.0 s by default)
 
 # ── Protocol (must match rocket_server.py) ───────────────────────────────────
 RELAY_1, RELAY_2, RELAY_3 = 1, 2, 3
@@ -68,7 +73,7 @@ THERMO = 6
 
 CMD_READ = 0b00
 CMD_SET = 0b01
-CMD_SERVO = 0b10
+CMD_HEARTBEAT = 0b10    # keep-alive for the server's watchdog
 CMD_SHUTDOWN = 0b11
 
 PACKET_SIZE = 5
@@ -215,6 +220,7 @@ class GroundStation:
         self._no_keyboard_activation(self.root)
         self.log("Ground station ready. Enter the Pi's address and press Connect.")
         self._tick_id = self.root.after(UI_REFRESH_MS, self._tick)
+        self._hb_id = self.root.after(HEARTBEAT_MS, self._heartbeat)
 
     # ── Layout ────────────────────────────────────────────────────────────
 
@@ -528,6 +534,13 @@ class GroundStation:
 
     # ── Periodic update (GUI thread) ──────────────────────────────────────
 
+    def _heartbeat(self):
+        try:
+            if self.link.connected:
+                self.link.send(0, CMD_HEARTBEAT)
+        finally:
+            self._hb_id = self.root.after(HEARTBEAT_MS, self._heartbeat)
+
     def _tick(self):
         try:
             self._drain_events()
@@ -603,6 +616,7 @@ class GroundStation:
                                                 "will then turn every output OFF.\n\nQuit anyway?"):
                 return
         self.root.after_cancel(self._tick_id)
+        self.root.after_cancel(self._hb_id)
         self.link.close()
         if self.rec_file:
             self.rec_file.close()

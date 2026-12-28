@@ -18,6 +18,9 @@ The server is built to fail safe:
 
 - When the Ground Station disconnects (or the link drops), every relay is set LOW
   and the servo goes back to closed before the server waits for the next connection.
+- A **heartbeat watchdog** does the same if the Ground Station goes silent for more than
+  1 s while the connection still looks open: a frozen laptop, Wi-Fi out of range, a
+  laptop going to sleep. The GUI sends a small keep-alive packet 5 times a second.
 - On Ctrl+C, SIGTERM (for example `systemctl stop`), the shutdown command, an
   unhandled exception or normal exit, it does the same and then releases the GPIO pins.
 
@@ -115,6 +118,8 @@ server and gives you:
 - **Live plots** of thrust (N) and temperature (°C) over the last 30 s, with current and
   peak values, and a red **NO DATA** warning if a sensor goes quiet for more than 1 s
 - **CSV recording** of the received telemetry on the laptop, and an event log
+- **Heartbeat** every 200 ms (`HEARTBEAT_MS`), sent from the GUI's own event loop, so if
+  the GUI freezes the heartbeats stop and the server turns every output off within 1 s
 
 Buttons never take keyboard focus, so a stray Space or Enter can't toggle a relay.
 Switch states are what the GUI **commanded**: the server does not report relay state
@@ -158,6 +163,13 @@ system on one laptop:
    Connect again and the plots carry on.
 6. Press **EMERGENCY STOP** (or Esc): the server prints `EMERGENCY SHUTDOWN INITIATED`
    and exits, and the GUI shows Disconnected.
+7. To see the **watchdog**, restart the server and run this one-line client. It turns
+   Relay 1 on and then stays connected without sending anything:
+   ```bash
+   python -c "import socket,struct,time; s=socket.create_connection(('127.0.0.1',5000)); s.sendall(struct.pack('<f',1.0)+bytes([5])); time.sleep(5)"
+   ```
+   About a second later the server prints `[WATCHDOG] No data from Ground Station ...`
+   and `Session ended — setting outputs to safe state`.
 
 To test against the real Pi, start `rocket_server.py` on the Pi and connect to its
 address (`raspberrypi.local` or its IP). The laptop and the Pi must be on the same
@@ -194,8 +206,11 @@ Every packet, in both directions, is exactly **5 bytes**:
 |------|----------------|--------|
 | `00` | `CMD_READ`     | Start streaming the port's value back at `TELEMETRY_HZ` (Thrust and Thermo only) |
 | `01` | `CMD_SET`      | Set a relay or the servo from the value |
-| `10` | `CMD_SERVO`    | Reserved, not used |
+| `10` | `CMD_HEARTBEAT`| Keep-alive, no other effect (port and value ignored). Any packet resets the watchdog; if none arrives for `HEARTBEAT_TIMEOUT_S`, the server ends the session and sets every output safe |
 | `11` | `CMD_SHUTDOWN` | Emergency stop: relays off, servo closed, then the server exits (port and value ignored) |
+
+A client must send something at least every `HEARTBEAT_TIMEOUT_S` (1 s), or the
+server drops it. `ground_station.py` sends `CMD_HEARTBEAT` every 200 ms.
 
 Example client in Python:
 
@@ -211,6 +226,7 @@ s.sendall(packet(5, 0b00))        # start thrust telemetry
 value, type_id = struct.unpack("<fB", s.recv(5))
 print(f"thrust = {value:.2f} N")
 s.sendall(packet(1, 0b01, 0.0))   # Relay_1 off
+s.sendall(packet(0, 0b10))        # heartbeat: repeat this at least every second to stay connected
 ```
 
 ## Configuration
@@ -229,6 +245,7 @@ near the top of [`rocket_server.py`](rocket_server.py), under
 | `SERVO_PIN` | 18 (BCM) | Servo signal (hardware PWM) |
 | `SERVO_MIN_PULSE`, `SERVO_MAX_PULSE` | 1 ms, 2 ms | Closed and open servo positions |
 | `TELEMETRY_HZ` | 20 | Telemetry packets per second per stream |
+| `HEARTBEAT_TIMEOUT_S` | 1.0 | End the session and set outputs safe if the Ground Station is silent this long (`None` disables) |
 | `LOADCELL_LOG`, `THERMO_LOG` | next to the script | CSV log paths |
 
 **Calibrating the load cell:** set `HX711_REF_UNIT = 1`, run the server, put a known
